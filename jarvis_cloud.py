@@ -1,4 +1,4 @@
-"""Jarvis V12 PAPER: resilient HTTP, local process lock, Telegram UX."""
+"""Jarvis V12: single-file PAPER bot with signal and tracking diagnostics."""
 
 import asyncio
 import copy
@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
+
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
+
 from telegram import Update
 from telegram.error import (
     BadRequest,
@@ -30,7 +32,8 @@ from telegram.error import (
     RetryAfter,
     TimedOut,
 )
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler
+
 
 LOG = logging.getLogger("jarvis")
 
@@ -55,6 +58,7 @@ HTTP_LOCAL = threading.local()
 CACHE_LOCK = threading.Lock()
 YAHOO_CACHE = {}
 YAHOO_RETRY_AFTER = {}
+
 YAHOO_FALLBACK_MAX_AGE = 900
 
 BROWSER_HEADERS = {
@@ -85,10 +89,7 @@ def single_instance(path="/tmp/jarvis_bot.lock"):
 
     try:
         try:
-            fcntl.flock(
-                fd,
-                fcntl.LOCK_EX | fcntl.LOCK_NB,
-            )
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             acquired = True
         except BlockingIOError:
             LOG.warning("Another instance is running, exiting")
@@ -105,11 +106,10 @@ def single_instance(path="/tmp/jarvis_bot.lock"):
 
         os.close(fd)
 
-        # Do not unlink: unlinking can introduce an inode race.
+        # Never unlink: another process may already hold this inode.
 
 
 def http_session():
-    # requests.Session is thread-local, not shared between workers.
     if not hasattr(HTTP_LOCAL, "session"):
         HTTP_LOCAL.session = requests.Session()
         HTTP_LOCAL.session.headers.update(BROWSER_HEADERS)
@@ -125,11 +125,7 @@ def http_session():
 
 
 def closed_yahoo_snapshot(payload, url, observed_at):
-    """
-    Cache only candles already complete at observation time.
-
-    Never promote a cached partial candle to a completed candle later.
-    """
+    """Cache only candles already complete when observed."""
     result = copy.deepcopy(payload)
     chart = result.get("chart", {})
 
@@ -140,10 +136,7 @@ def closed_yahoo_snapshot(payload, url, observed_at):
         urlsplit(url).query
     ).get("interval", [""])[0]
 
-    seconds = {
-        "1h": 3600,
-        "5m": 300,
-    }.get(interval)
+    seconds = {"1h": 3600, "5m": 300}.get(interval)
 
     if seconds is None:
         raise ValueError("Unsupported Yahoo cache interval")
@@ -157,9 +150,7 @@ def closed_yahoo_snapshot(payload, url, observed_at):
             if int(ts) + seconds <= observed_at
         ]
 
-        item["timestamp"] = [
-            stamps[i] for i in keep
-        ]
+        item["timestamp"] = [stamps[i] for i in keep]
 
         for group in item["indicators"].values():
             for values in group:
@@ -169,9 +160,7 @@ def closed_yahoo_snapshot(payload, url, observed_at):
                             raise ValueError(
                                 "Mismatched Yahoo quote lengths"
                             )
-                        values[key] = [
-                            series[i] for i in keep
-                        ]
+                        values[key] = [series[i] for i in keep]
 
         frame = pd.DataFrame(
             item["indicators"]["quote"][0],
@@ -184,8 +173,6 @@ def closed_yahoo_snapshot(payload, url, observed_at):
                     ["Open", "High", "Low", "Close"]
                 ].isna().all(axis=1)
             ]
-
-            # Invalid data must not overwrite the last valid cache.
             normalize(frame, seconds, observed_at)
 
     return result
@@ -206,9 +193,7 @@ def yahoo_cached(url):
 
 
 def json_get(url):
-    host = (
-        urlsplit(url).hostname or ""
-    ).lower()
+    host = (urlsplit(url).hostname or "").lower()
 
     yahoo = host in {
         "query1.finance.yahoo.com",
@@ -220,11 +205,7 @@ def json_get(url):
             entry = YAHOO_CACHE.get(url)
             cooldown = YAHOO_RETRY_AFTER.get(url, 0)
 
-            # Short successful-response cache reduces duplicate requests.
-            if (
-                entry
-                and time.monotonic() - entry[0] < 30
-            ):
+            if entry and time.monotonic() - entry[0] < 30:
                 return copy.deepcopy(entry[1])
 
         if time.monotonic() < cooldown:
@@ -232,7 +213,7 @@ def json_get(url):
 
             if cached is not None:
                 LOG.warning(
-                    "Yahoo cooldown: using cached CLOSED candles; "
+                    "Yahoo cooldown: cached CLOSED candles; "
                     "freshness gates remain active"
                 )
                 return cached
@@ -242,8 +223,6 @@ def json_get(url):
             )
 
     last_error = None
-
-    # Initial request + three Yahoo retries: 2s, 4s, 8s.
     attempts = 4 if yahoo else 1
 
     for attempt in range(attempts):
@@ -261,20 +240,13 @@ def json_get(url):
                 status = response.status_code
 
                 transient = status in (
-                    403,
-                    408,
-                    425,
-                    429,
-                    500,
-                    502,
-                    503,
-                    504,
+                    403, 408, 425, 429,
+                    500, 502, 503, 504,
                 )
 
                 header = response.headers.get(
                     "Retry-After", ""
                 )
-
                 if header.isdigit():
                     retry_after = min(30, int(header))
 
@@ -292,22 +264,18 @@ def json_get(url):
                         raise ValueError(
                             "Market-data response too large"
                         )
-
                     parts.append(part)
 
                 payload = json.loads(b"".join(parts))
 
             if yahoo:
                 safe = closed_yahoo_snapshot(
-                    payload,
-                    url,
-                    observed,
+                    payload, url, observed
                 )
 
                 with CACHE_LOCK:
                     YAHOO_CACHE[url] = (
-                        time.monotonic(),
-                        safe,
+                        time.monotonic(), safe
                     )
                     YAHOO_RETRY_AFTER.pop(url, None)
 
@@ -349,12 +317,9 @@ def json_get(url):
                 break
 
             if attempt < attempts - 1:
-                # Executed in a worker thread, not the event loop.
+                # Runs only in a worker thread.
                 time.sleep(
-                    max(
-                        2 ** (attempt + 1),
-                        retry_after,
-                    )
+                    max(2 ** (attempt + 1), retry_after)
                 )
 
     if yahoo:
@@ -367,8 +332,8 @@ def json_get(url):
 
         if cached is not None:
             LOG.warning(
-                "Yahoo failed: using cached CLOSED candles; "
-                "no timestamps are advanced"
+                "Yahoo failed: cached CLOSED candles used; "
+                "timestamps were not advanced"
             )
             return cached
 
@@ -393,9 +358,7 @@ def local_time(ts):
 
 
 def next_window(pair, now):
-    candidate = (
-        int(now) // 3600 + 1
-    ) * 3600
+    candidate = (int(now) // 3600 + 1) * 3600
 
     for _ in range(8 * 24):
         if in_session(pair, candidate):
@@ -441,14 +404,8 @@ def chart_snapshot(
         levels = {
             key: trade.get(key)
             for key in (
-                "entry",
-                "reference",
-                "sl",
-                "tp1",
-                "tp2",
-                "distance",
-                "side",
-                "id",
+                "entry", "reference", "sl", "tp1",
+                "tp2", "distance", "side", "id",
             )
         }
 
@@ -493,7 +450,8 @@ def update_message(trade, kind, stamp):
             f"🎯 TP2: {price(pair, t['tp2'])} "
             "(50% at 2R)\n"
             f"💰 Initial risk: ${t['risk']:.2f}\n"
-            "Entry at 5m open, confirmed using a completed candle."
+            "Entry at 5m open, confirmed using "
+            "a completed candle."
         )
 
     elif kind == "TP1":
@@ -503,8 +461,10 @@ def update_message(trade, kind, stamp):
             "(+1R on that half).\n"
             "💵 Booked: +0.50R / "
             f"+${t['risk'] * 0.5:.2f} before costs.\n"
-            f"🛑 Original SL retained: {price(pair, t['sl'])}\n"
-            f"⏳ Remaining 50% target: {price(pair, t['tp2'])}"
+            f"🛑 Original SL retained: "
+            f"{price(pair, t['sl'])}\n"
+            f"⏳ Remaining 50% target: "
+            f"{price(pair, t['tp2'])}"
         )
 
     elif kind in ("TP2", "SL"):
@@ -513,7 +473,8 @@ def update_message(trade, kind, stamp):
         text = (
             (
                 f"🏆 FULL TP2 HIT: {header}\n"
-                "Remaining 50% closed at 2R; trade completed.\n"
+                "Remaining 50% closed at 2R; "
+                "trade completed.\n"
             )
             if kind == "TP2"
             else (
@@ -524,7 +485,8 @@ def update_message(trade, kind, stamp):
         )
 
         text += (
-            f"📊 Whole-trade gross: {t['gross_r']:+.2f}R\n"
+            f"📊 Whole-trade gross: "
+            f"{t['gross_r']:+.2f}R\n"
             f"💸 Assumed costs: {t['cost_r']:.2f}R\n"
             f"💰 Whole-trade NET: {net:+.2f}R / "
             f"${net * t['risk']:+.2f}"
@@ -548,8 +510,8 @@ def update_message(trade, kind, stamp):
         text = (
             f"🔎 TRADE NEEDS REVIEW: {header}\n"
             "Missing 5m history; outcome is unknown.\n"
-            "New entries paused. Tracking retries when "
-            "the missing data is available."
+            "New entries paused. Tracking retries "
+            "when the missing data is available."
         )
 
     else:
@@ -563,6 +525,96 @@ def update_message(trade, kind, stamp):
         + f"\n🕒 {local_time(stamp)}"
         + "\n🧪 PAPER ONLY"
     )
+
+
+def indicator_report(frame, pair, now):
+    if frame is None or len(frame) < 200:
+        return (
+            "📊 Analysis unavailable: fewer than "
+            "200 valid completed 1H candles."
+        )
+
+    close = frame.Close
+
+    e20 = float(
+        close.ewm(span=20, adjust=False).mean().iloc[-1]
+    )
+    e50 = float(
+        close.ewm(span=50, adjust=False).mean().iloc[-1]
+    )
+
+    delta = close.diff().dropna()
+    gain = wilder_last(delta.clip(lower=0))
+    loss = wilder_last(-delta.clip(upper=0))
+
+    rsi = (
+        50 if gain == loss == 0
+        else (
+            100 if loss == 0
+            else 100 - 100 / (1 + gain / loss)
+        )
+    )
+
+    tr = pd.concat(
+        [
+            frame.High - frame.Low,
+            (frame.High - close.shift()).abs(),
+            (frame.Low - close.shift()).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+
+    atr = float(wilder_last(tr))
+    current = float(close.iloc[-1])
+    gap = abs(e20 - e50) / current * 100
+
+    closed = int(frame.index[-1]) + 3600
+    fresh = 0 <= now - closed < 600
+    session = in_session(pair, now)
+
+    side = (
+        "BUY" if e20 > e50
+        else ("SELL" if e20 < e50 else "NONE")
+    )
+
+    momentum = (
+        55 < rsi < 70 if side == "BUY"
+        else (
+            30 < rsi < 45 if side == "SELL"
+            else False
+        )
+    )
+
+    def mark(ok):
+        return "✅" if ok else "❌"
+
+    return (
+        f"🧠 SIGNAL REASON — {pair.upper()} | 1H\n"
+        f"💱 Last closed price: {price(pair, current)}\n"
+        f"{mark(side != 'NONE')} Trend: {side}; "
+        f"EMA20 {price(pair, e20)}, "
+        f"EMA50 {price(pair, e50)}\n"
+        f"{mark(momentum)} RSI(14): {rsi:.1f}; "
+        "BUY 55<RSI<70, SELL 30<RSI<45\n"
+        f"{mark(gap >= .12)} EMA gap: {gap:.3f}%; "
+        "minimum 0.120%\n"
+        f"{mark(math.isfinite(atr) and atr > 0)} "
+        f"ATR(14): {price(pair, atr)}; "
+        f"SL distance {price(pair, 1.5 * atr)}\n"
+        f"{mark(fresh)} Latest candle closed: "
+        f"{local_time(closed)}; "
+        f"age {max(0, int(now - closed))}s\n"
+        f"{mark(session)} Session: "
+        f"{'eligible' if session else 'closed/outside allowed session'}\n"
+        "Indicators alone do not authorize entry: "
+        "timing, tracking and account-risk "
+        "checks must also pass."
+    )
+
+
+def queue_tracking_alert(store, text, now):
+    with store.db() as db:
+        store.notify(db, text, now)
 
 
 @dataclass(frozen=True)
@@ -583,16 +635,14 @@ class Settings:
     def load(cls):
         def ids(name):
             values = frozenset(
-                int(x.strip())
-                for x in os.getenv(name, "").split(",")
-                if x.strip()
+                int(value.strip())
+                for value in os.getenv(name, "").split(",")
+                if value.strip()
             )
-
             if not values:
                 raise ValueError(
                     f"{name} must contain numeric Telegram IDs"
                 )
-
             return values
 
         cfg = cls(
@@ -620,12 +670,8 @@ class Settings:
         )
 
         numbers = (
-            cfg.account,
-            cfg.risk,
-            cfg.max_open,
-            cfg.daily,
-            cfg.drawdown,
-            cfg.cost_r,
+            cfg.account, cfg.risk, cfg.max_open,
+            cfg.daily, cfg.drawdown, cfg.cost_r,
         )
 
         if (
@@ -705,10 +751,10 @@ def normalize(frame, seconds, now):
     index = pd.to_numeric(frame.index, errors="raise")
 
     if any(
-        not math.isfinite(float(x))
-        or float(x) != int(x)
-        or int(x) < 0
-        for x in index
+        not math.isfinite(float(value))
+        or float(value) != int(value)
+        or int(value) < 0
+        for value in index
     ):
         raise ValueError("Invalid candle timestamp")
 
@@ -720,7 +766,7 @@ def normalize(frame, seconds, now):
 
     if (
         frame.index.has_duplicates
-        or any(int(x) % seconds for x in frame.index)
+        or any(int(value) % seconds for value in frame.index)
     ):
         raise ValueError(
             "Duplicate or misaligned candle timestamp"
@@ -868,7 +914,6 @@ def signal_check(pair, now):
         return frame, None, "WAIT: outside the trading session."
 
     close = frame.Close
-
     e20 = float(
         close.ewm(span=20, adjust=False).mean().iloc[-1]
     )
@@ -881,16 +926,14 @@ def signal_check(pair, now):
     loss = wilder_last(-change.clip(upper=0))
 
     rsi = (
-        50
-        if gain == loss == 0
+        50 if gain == loss == 0
         else (
-            100
-            if loss == 0
+            100 if loss == 0
             else 100 - 100 / (1 + gain / loss)
         )
     )
 
-    true_range = pd.concat(
+    tr = pd.concat(
         [
             frame.High - frame.Low,
             (frame.High - close.shift()).abs(),
@@ -899,26 +942,24 @@ def signal_check(pair, now):
         axis=1,
     ).max(axis=1)
 
-    atr = wilder_last(true_range)
-    current_price = float(close.iloc[-1])
+    atr = wilder_last(tr)
+    current = float(close.iloc[-1])
 
     side = (
-        1
-        if e20 > e50 and 55 < rsi < 70
+        1 if e20 > e50 and 55 < rsi < 70
         else (
-            -1
-            if e20 < e50 and 30 < rsi < 45
+            -1 if e20 < e50 and 30 < rsi < 45
             else 0
         )
     )
 
     if (
         not all(
-            math.isfinite(x)
-            for x in (current_price, atr, rsi, e20, e50)
+            math.isfinite(value)
+            for value in (current, atr, rsi, e20, e50)
         )
         or atr <= 0
-        or abs(e20 - e50) / current_price < 0.0012
+        or abs(e20 - e50) / current < 0.0012
         or not side
     ):
         return (
@@ -933,7 +974,7 @@ def signal_check(pair, now):
             "pair": pair,
             "candle": candle,
             "side": side,
-            "reference": current_price,
+            "reference": current,
             "distance": 1.5 * atr,
             "rsi": rsi,
         },
@@ -989,6 +1030,7 @@ def advance(trade, ts, bar):
         else bar.Low <= t["tp2"]
     )
 
+    # Strict stop-first when the same candle touches both.
     if stop:
         fill = (
             min(bar.Open, t["sl"])
@@ -1013,10 +1055,7 @@ def advance(trade, ts, bar):
 
     else:
         if hit1 and t["status"] == "OPEN":
-            t.update(
-                status="PARTIAL",
-                remaining=0.5,
-            )
+            t.update(status="PARTIAL", remaining=0.5)
             t["gross_r"] += 0.5
             events.append((ts + 300, "TP1", 0.5))
 
@@ -1176,9 +1215,7 @@ class Store:
         LOG.info(
             "Ledger %s initialized; initial balance %.2f; "
             "legacy preserved=%s",
-            ledger,
-            balance,
-            legacy,
+            ledger, balance, legacy,
         )
 
         if balance != self.cfg.account:
@@ -1191,12 +1228,7 @@ class Store:
         return ledger
 
     def notify(
-        self,
-        db,
-        text,
-        now,
-        extra=None,
-        chart=None,
+        self, db, text, now, extra=None, chart=None
     ):
         chats = {
             row[0]
@@ -1268,11 +1300,7 @@ class Store:
             )
 
     def reserve(
-        self,
-        setup,
-        now,
-        requester=None,
-        frame=None,
+        self, setup, now, requester=None, frame=None
     ):
         pair = setup["pair"]
 
@@ -1327,13 +1355,9 @@ class Store:
                 return "Existing active paper trade for this pair."
 
             if db.execute(
-                f"SELECT 1 FROM {T} "
-                "WHERE pair=? AND (candle=? OR created>?)",
-                (
-                    pair,
-                    setup["candle"],
-                    now - 21600,
-                ),
+                f"SELECT 1 FROM {T} WHERE pair=? "
+                "AND (candle=? OR created>?)",
+                (pair, setup["candle"], now - 21600),
             ).fetchone():
                 return (
                     "Duplicate/cooldown: already processed; "
@@ -1354,10 +1378,8 @@ class Store:
             day = datetime.fromtimestamp(
                 now, self.tz
             ).replace(
-                hour=0,
-                minute=0,
-                second=0,
-                microsecond=0,
+                hour=0, minute=0,
+                second=0, microsecond=0,
             ).timestamp()
 
             losses = -db.execute(
@@ -1396,17 +1418,11 @@ class Store:
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    pair,
-                    setup["candle"],
-                    now,
-                    fill_at,
-                    fill_at - 300,
-                    setup["side"],
-                    setup["reference"],
-                    setup["distance"],
-                    risk,
-                    self.cfg.cost_r,
-                    "PENDING",
+                    pair, setup["candle"], now,
+                    fill_at, fill_at - 300,
+                    setup["side"], setup["reference"],
+                    setup["distance"], risk,
+                    self.cfg.cost_r, "PENDING",
                 ),
             )
 
@@ -1420,16 +1436,21 @@ class Store:
                 "🚨 NEW PAPER SIGNAL: "
                 f"{'BUY' if setup['side'] == 1 else 'SELL'} "
                 f"{pair.upper()} | #{cursor.lastrowid}\n"
-                f"📉 Entry Ref: {price(pair, setup['reference'])}\n"
-                f"🛑 SL Dist: {price(pair, setup['distance'])} "
-                "(1.5 ATR)\n"
+                f"📉 Entry Ref: "
+                f"{price(pair, setup['reference'])}\n"
+                f"🛑 SL Dist: "
+                f"{price(pair, setup['distance'])} (1.5 ATR)\n"
                 f"📊 RSI: {setup['rsi']:.1f}\n"
                 f"💰 Risk: ${risk:.2f} + "
                 f"{self.cfg.cost_r:.2f}R assumed costs\n"
                 "⏳ Status: PENDING — next 5m open at "
                 f"{local_time(fill_at)}\n"
-                "50% at 1R; 50% at 2R. Original SL retained.\n"
-                "🧪 PAPER ONLY"
+                "50% at 1R; 50% at 2R. "
+                "Original SL retained.\n🧪 PAPER ONLY"
+            )
+
+            text += "\n\n" + indicator_report(
+                frame, pair, now
             )
 
             snapshot = dict(
@@ -1442,19 +1463,11 @@ class Store:
             )
 
             image = chart_snapshot(
-                frame,
-                pair,
-                "1H",
-                "PENDING",
-                snapshot,
+                frame, pair, "1H", "PENDING", snapshot
             )
 
             self.notify(
-                db,
-                text,
-                now,
-                requester,
-                image,
+                db, text, now, requester, image
             )
 
             return text
@@ -1475,7 +1488,6 @@ class Store:
 
             for trade in trades:
                 old_status = trade["status"]
-
                 bars = frame.loc[
                     frame.index > trade["checked"]
                 ]
@@ -1519,10 +1531,8 @@ class Store:
                             "(trade_id,ts,kind,pnl) "
                             "VALUES (?,?,?,?)",
                             (
-                                trade["id"],
-                                stamp,
-                                kind,
-                                delta_r * trade["risk"],
+                                trade["id"], stamp,
+                                kind, delta_r * trade["risk"],
                             ),
                         )
 
@@ -1531,12 +1541,8 @@ class Store:
                         )
 
                         image = chart_snapshot(
-                            frame,
-                            pair,
-                            "5m",
-                            notice,
-                            trade,
-                            ts,
+                            frame, pair, "5m",
+                            notice, trade, ts,
                         )
 
                         self.notify(
@@ -1547,7 +1553,6 @@ class Store:
                             now,
                             chart=image,
                         )
-
                         emitted = True
 
                     if trade["status"] in (
@@ -1578,20 +1583,10 @@ class Store:
                     )
 
                 columns = [
-                    "status",
-                    "review_from",
-                    "entry",
-                    "sl",
-                    "tp1",
-                    "tp2",
-                    "remaining",
-                    "gross_r",
-                    "mark",
-                    "mark_ts",
-                    "closed",
-                    "net_r",
-                    "checked",
-                    "reason",
+                    "status", "review_from", "entry",
+                    "sl", "tp1", "tp2", "remaining",
+                    "gross_r", "mark", "mark_ts",
+                    "closed", "net_r", "checked", "reason",
                 ]
 
                 assignments = ",".join(
@@ -1602,8 +1597,10 @@ class Store:
                     f"UPDATE {T} SET "
                     + assignments
                     + " WHERE id=?",
-                    [trade.get(column) for column in columns]
-                    + [trade["id"]],
+                    [
+                        trade.get(column)
+                        for column in columns
+                    ] + [trade["id"]],
                 )
 
                 if (
@@ -1611,14 +1608,10 @@ class Store:
                     and trade["status"] != old_status
                 ):
                     image = chart_snapshot(
-                        frame,
-                        pair,
-                        "5m",
-                        trade["status"],
-                        trade,
+                        frame, pair, "5m",
+                        trade["status"], trade,
                         trade["checked"],
                     )
-
                     self.notify(
                         db,
                         update_message(
@@ -1634,14 +1627,10 @@ class Store:
                     and not emitted
                 ):
                     image = chart_snapshot(
-                        frame,
-                        pair,
-                        "5m",
-                        "RESUMED",
-                        trade,
+                        frame, pair, "5m",
+                        "RESUMED", trade,
                         trade["checked"],
                     )
-
                     self.notify(
                         db,
                         update_message(
@@ -1656,39 +1645,27 @@ class Store:
         cutoff = now - days * 86400 if days else 0
 
         with self.db() as db:
-            base = float(
-                db.execute(
-                    f"SELECT value FROM {M} "
-                    "WHERE key='initial_balance'"
-                ).fetchone()[0]
-            )
-
-            ledger = db.execute(
-                f"SELECT value FROM {M} "
-                "WHERE key='ledger_id'"
-            ).fetchone()[0]
-
-            legacy = db.execute(
-                f"SELECT value FROM {M} "
-                "WHERE key='legacy_preserved'"
-            ).fetchone()[0]
-
-            cash = base + db.execute(
-                f"SELECT COALESCE(SUM(pnl),0) FROM {E}"
-            ).fetchone()[0]
-
-            booked = db.execute(
-                f"SELECT COALESCE(SUM(pnl),0) FROM {E} "
-                "WHERE ts>=?",
-                (cutoff,),
-            ).fetchone()[0]
-
             rows = [
                 dict(row)
                 for row in db.execute(
                     f"SELECT * FROM {T}"
                 )
             ]
+            meta = dict(
+                db.execute(
+                    f"SELECT key,value FROM {M}"
+                )
+            )
+
+            base = float(meta["initial_balance"])
+            cash = base + db.execute(
+                f"SELECT COALESCE(SUM(pnl),0) FROM {E}"
+            ).fetchone()[0]
+            booked = db.execute(
+                f"SELECT COALESCE(SUM(pnl),0) FROM {E} "
+                "WHERE ts>=?",
+                (cutoff,),
+            ).fetchone()[0]
 
         floating = sum(
             trade["remaining"]
@@ -1703,76 +1680,78 @@ class Store:
         )
 
         lines = [
-            f"PAPER ledger {ledger}"
-            + (" | last 7 days" if days else " | all time"),
-            f"Cash ${cash:.2f}; "
+            "📊 PAPER STATS — "
+            + ("last 7 days" if days else "all time"),
+            f"Ledger {meta['ledger_id']}",
+            f"💵 Cash ${cash:.2f} | "
             f"last-mark equity ~${cash + floating:.2f}",
-            f"Booked PnL in window ${booked:.2f} "
-            "(includes fees/partials).",
+            f"📈 Booked PnL in window ${booked:+.2f} "
+            "(fees/partials included)",
         ]
 
         for pair in PAIRS:
-            closed = [
-                trade
-                for trade in rows
+            group = [
+                trade for trade in rows
                 if trade["pair"] == pair
-                and trade["status"] == "CLOSED"
+            ]
+            closed = [
+                trade for trade in group
+                if trade["status"] == "CLOSED"
                 and trade["closed"] >= cutoff
             ]
 
+            tp2 = sum(
+                trade["reason"] == "TP2"
+                for trade in closed
+            )
+            sl = sum(
+                trade["reason"] == "SL"
+                for trade in closed
+            )
             wins = sum(
                 trade["net_r"] > 0
                 for trade in closed
             )
-
             winrate = (
-                f"{wins / len(closed) * 100:.1f}%"
-                if closed
-                else "N/A"
+                f"{100 * wins / len(closed):.1f}%"
+                if closed else "N/A"
             )
 
-            active = sum(
-                trade["pair"] == pair
-                and trade["status"] in ACTIVE
-                for trade in rows
-            )
+            def count(status):
+                return sum(
+                    trade["status"] == status
+                    for trade in group
+                )
 
-            lines.append(
-                f"{pair.upper()}: closed {len(closed)}, "
-                f"win {winrate}, active/review {active}"
-            )
+            lines.extend([
+                "",
+                f"💱 {pair.upper()}",
+                f"🏆 TP2 {tp2} | ❌ SL {sl} | "
+                f"closed {len(closed)}",
+                f"⏳ Pending {count('PENDING')} | "
+                f"🟡 Open {count('OPEN')} | "
+                f"🎯 Partial {count('PARTIAL')} | "
+                f"🔎 Review {count('REVIEW')}",
+                f"📊 Profitable closed trades: "
+                f"{winrate} (after costs)",
+            ])
 
-        if any(
-            trade["status"] == "REVIEW"
-            for trade in rows
-        ):
-            lines.append(
-                "REVIEW: equity marks may be stale; "
-                "new entries blocked."
-            )
+        lines.extend([
+            "",
+            "🥇 GOLD: disabled until an XAUUSD "
+            "spot-candle bridge is connected.",
+            "Active counts are current; outcome counts "
+            "use the selected window. TP1 is not counted "
+            "as a completed win.",
+        ])
 
-        if any(
-            trade["status"] in ACTIVE
-            and trade["mark_ts"]
-            and market_open(trade["pair"], now)
-            and now - trade["mark_ts"] > 900
-            for trade in rows
-        ):
-            lines.append(
-                "Warning: some equity marks are "
-                "older than 15 minutes."
-            )
-
-        if legacy == "1":
+        if meta.get("legacy_preserved") == "1":
             lines.append(
                 "Legacy tables preserved separately; "
-                "not included in this fresh ledger."
+                "these numbers are this ledger only."
             )
 
-        return (
-            "\n".join(lines)
-            + "\nOHLC estimates, assumed costs; no broker fills."
-        )
+        return "\n".join(lines)
 
     def export(self):
         with self.db() as db:
@@ -1782,7 +1761,6 @@ class Store:
 
             output = io.StringIO()
             writer = csv.writer(output)
-
             writer.writerow(
                 [column[0] for column in cursor.description]
             )
@@ -1823,11 +1801,7 @@ class Store:
             ]
 
     def delivery(
-        self,
-        message,
-        now,
-        delay=None,
-        forbidden=False,
+        self, message, now, delay=None, forbidden=False
     ):
         with self.db() as db:
             if forbidden:
@@ -1895,7 +1869,6 @@ def make_chart(
                     if row.Close >= row.Open
                     else "#d44343"
                 )
-
                 ax.plot(
                     [stamp, stamp],
                     [row.Low, row.High],
@@ -1938,11 +1911,9 @@ def make_chart(
                         and trade.get("distance") is not None
                     ):
                         multiplier = (
-                            -1
-                            if key == "sl"
+                            -1 if key == "sl"
                             else (1 if key == "tp1" else 2)
                         )
-
                         value = (
                             reference
                             + multiplier
@@ -1991,8 +1962,7 @@ def make_chart(
 
             ax.xaxis.set_major_locator(
                 mdates.AutoDateLocator(
-                    minticks=3,
-                    maxticks=6,
+                    minticks=3, maxticks=6
                 )
             )
             ax.xaxis.set_major_formatter(
@@ -2003,8 +1973,7 @@ def make_chart(
             )
             ax.yaxis.set_major_formatter(
                 FormatStrFormatter(
-                    "%.2f"
-                    if pair == "btcusd"
+                    "%.2f" if pair == "btcusd"
                     else "%.5f"
                 )
             )
@@ -2014,11 +1983,8 @@ def make_chart(
 
             output = io.BytesIO()
             fig.savefig(
-                output,
-                format="png",
-                dpi=120,
+                output, format="png", dpi=120
             )
-
             return output.getvalue()
 
         finally:
@@ -2050,9 +2016,10 @@ def render_notice(raw):
 
 def explain_check(pair, now):
     frame, setup, reason = signal_check(pair, now)
+    report = indicator_report(frame, pair, now)
 
     if setup:
-        return frame, setup, reason
+        return frame, setup, reason + "\n\n" + report
 
     next_ts = next_window(pair, now)
 
@@ -2088,14 +2055,12 @@ def explain_check(pair, now):
             close = frame.Close
             e20 = float(
                 close.ewm(
-                    span=20,
-                    adjust=False,
+                    span=20, adjust=False
                 ).mean().iloc[-1]
             )
             e50 = float(
                 close.ewm(
-                    span=50,
-                    adjust=False,
+                    span=50, adjust=False
                 ).mean().iloc[-1]
             )
 
@@ -2104,16 +2069,14 @@ def explain_check(pair, now):
             loss = wilder_last(-delta.clip(upper=0))
 
             rsi = (
-                50
-                if gain == loss == 0
+                50 if gain == loss == 0
                 else (
-                    100
-                    if loss == 0
+                    100 if loss == 0
                     else 100 - 100 / (1 + gain / loss)
                 )
             )
 
-            true_range = pd.concat(
+            tr = pd.concat(
                 [
                     frame.High - frame.Low,
                     (frame.High - close.shift()).abs(),
@@ -2129,7 +2092,7 @@ def explain_check(pair, now):
                 )
                 and abs(e20 - e50)
                 / float(close.iloc[-1]) >= 0.0012
-                and wilder_last(true_range) > 0
+                and wilder_last(tr) > 0
             )
 
             if aligned:
@@ -2152,9 +2115,17 @@ def explain_check(pair, now):
                     "= :30 IST, not :00 IST."
                 )
 
-            return frame, None, text
+            return (
+                frame, None,
+                text + "\n\n" + report,
+            )
 
-    return frame, None, "⏳ " + reason + "\n" + following
+    return (
+        frame,
+        None,
+        "⏳ " + reason + "\n" + following
+        + "\n\n" + report,
+    )
 
 
 class Engine:
@@ -2170,9 +2141,7 @@ class Engine:
 
     async def run(self, function, *args):
         if function in (
-            fetch,
-            signal_check,
-            explain_check,
+            fetch, signal_check, explain_check
         ):
             async with self.workers:
                 return await asyncio.to_thread(
@@ -2184,13 +2153,14 @@ class Engine:
         )
 
     async def refresh(self):
+        self.tracking_issues = []
+
         trades = await self.run(self.store.active)
         cursors = {}
 
         for trade in trades:
             pair = trade["pair"]
             start = trade["checked"] + 300
-
             cursors[pair] = min(
                 cursors.get(pair, start),
                 start,
@@ -2200,14 +2170,8 @@ class Engine:
 
         results = await asyncio.gather(
             *(
-                self.run(
-                    fetch,
-                    pair,
-                    5,
-                    now,
-                    since,
-                )
-                for pair, since in cursors.items()
+                self.run(fetch, pair, 5, now, start)
+                for pair, start in cursors.items()
             ),
             return_exceptions=True,
         )
@@ -2216,30 +2180,78 @@ class Engine:
 
         for pair, result in zip(cursors, results):
             if isinstance(result, BaseException):
-                LOG.warning(
-                    "Tracking fetch failed for %s: %s",
-                    pair,
-                    type(result).__name__,
+                code = getattr(
+                    getattr(result, "response", None),
+                    "status_code",
+                    None,
                 )
+                detail = (
+                    f"{pair.upper()}: data fetch "
+                    f"{type(result).__name__}"
+                    + (f" HTTP {code}" if code else "")
+                )
+                self.tracking_issues.append(detail)
+                LOG.warning("%s", detail)
                 healthy = False
                 continue
 
             await self.run(
-                self.store.track,
-                pair,
-                result,
-                now,
+                self.store.track, pair, result, now
             )
 
         for trade in await self.run(self.store.active):
-            stale = (
+            age = now - trade["checked"] - 300
+
+            if trade["status"] == "REVIEW":
+                healthy = False
+                self.tracking_issues.append(
+                    f"#{trade['id']} {trade['pair'].upper()}: "
+                    f"REVIEW; {trade.get('reason') or 'history gap'}; "
+                    "last processed close "
+                    f"{local_time(trade['checked'] + 300)}"
+                )
+
+            elif (
                 trade["status"] != "PENDING"
                 and market_open(trade["pair"], now)
-                and now - trade["checked"] - 300 > 900
+                and age > 900
+            ):
+                healthy = False
+                self.tracking_issues.append(
+                    f"#{trade['id']} {trade['pair'].upper()}: "
+                    "catching up/stale, last processed close "
+                    f"{local_time(trade['checked'] + 300)}, "
+                    f"age {int(age // 60)} min"
+                )
+
+        was_healthy = getattr(
+            self, "_diag_healthy", True
+        )
+        self._diag_healthy = healthy
+
+        if (
+            not healthy
+            and now - getattr(self, "_diag_notice_at", 0)
+            >= 1800
+        ):
+            self._diag_notice_at = now
+
+            await self.run(
+                queue_tracking_alert,
+                self.store,
+                "⏸ Automatic signals paused:\n"
+                + "\n".join(self.tracking_issues),
+                now,
             )
 
-            if trade["status"] == "REVIEW" or stale:
-                healthy = False
+        elif healthy and not was_healthy:
+            await self.run(
+                queue_tracking_alert,
+                self.store,
+                "✅ Tracking recovered. Fresh setups must "
+                "still pass timing, strategy and risk checks.",
+                now,
+            )
 
         return healthy
 
@@ -2251,6 +2263,8 @@ class Engine:
         )
 
         if setup:
+            analysis = reason
+
             reason = await self.run(
                 self.store.reserve,
                 setup,
@@ -2258,6 +2272,11 @@ class Engine:
                 requester,
                 frame,
             )
+
+            if not reason.startswith(
+                "🚨 NEW PAPER SIGNAL:"
+            ):
+                reason += "\n\n" + analysis
 
             if (
                 "expired" in reason
@@ -2268,13 +2287,11 @@ class Engine:
                 )
 
                 reason = (
-                    "⏳ "
-                    + reason
+                    "⏳ " + reason
                     + (
                         "\nNext scheduled check: "
                         f"{local_time(next_ts)}."
-                        if next_ts
-                        else ""
+                        if next_ts else ""
                     )
                 )
 
@@ -2286,22 +2303,18 @@ class Engine:
         if raw not in cache:
             try:
                 cache[raw] = await self.run(
-                    render_notice,
-                    raw,
+                    render_notice, raw
                 )
             except Exception as exc:
                 text, _ = await self.run(
-                    unpack_notice,
-                    raw,
+                    unpack_notice, raw
                 )
-
                 cache[raw] = (
                     text
                     + "\n⚠️ Chart unavailable; "
                     "accounting is unaffected.",
                     None,
                 )
-
                 LOG.warning(
                     "Update chart failed: %s",
                     type(exc).__name__,
@@ -2470,12 +2483,8 @@ class Engine:
 
         return ok
 
-    async def command(
-        self,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-    ):
-        command = (
+    async def command(self, update, context):
+        cmd = (
             update.effective_message.text
             .split()[0]
             .split("@")[0]
@@ -2484,155 +2493,207 @@ class Engine:
         )
 
         if not await self.allowed(
-            update,
-            command in ("export", "cleanup"),
+            update, cmd in ("export", "cleanup")
         ):
             return
 
-        message = update.effective_message
+        msg = update.effective_message
 
-        if command in ("start", "stop"):
+        if cmd in ("start", "stop"):
             await self.run(
                 self.store.subscribe,
                 update.effective_chat.id,
-                command == "start",
+                cmd == "start",
             )
-
-            await message.reply_text(
-                "Subscribed to PAPER signals. /help"
-                if command == "start"
+            await msg.reply_text(
+                "✅ Subscribed to PAPER signals. /help /status"
+                if cmd == "start"
                 else (
                     "Unsubscribed; existing model trades "
                     "continue tracking."
                 )
             )
+            return
 
-        elif command == "signal":
-            aliases = {
-                "btc-usd": "btcusd",
-                "eurusd=x": "eurusd",
-                "gbpusd=x": "gbpusd",
-            }
-
-            argument = (
-                context.args[0].lower()
-                if context.args
-                else "btcusd"
-            )
-            pair = aliases.get(argument, argument)
-
-            if pair not in PAIRS:
-                await message.reply_text(
-                    "Use /signal btcusd, eurusd or gbpusd. "
-                    "XAUUSD is disabled."
-                )
-                return
-
-            if self.pipeline.locked():
-                await message.reply_text(
-                    "Another check is running; retry shortly. "
-                    "/stats remains available."
-                )
-                return
-
-            await message.reply_text(
-                "Checking fresh completed candles: "
-                f"{pair.upper()}..."
-            )
-
-            async with self.pipeline:
-                if not await self.refresh():
-                    await message.reply_text(
-                        "New entries paused: tracking stale, "
-                        "catching up, unavailable or in REVIEW."
-                    )
-                    return
-
-                frame, reason = await self.check(
-                    pair,
-                    update.effective_chat.id,
-                )
-
-            new_signal = reason.startswith(
-                "🚨 NEW PAPER SIGNAL:"
-            )
-
-            await message.reply_text(
-                "🔔 Paper signal created; entry/outcome "
-                "updates enabled. Use /stop to unsubscribe."
-                if new_signal
-                else reason
-            )
-
-            await self.flush(context.bot)
-
-            if not new_signal and not frame.empty:
-                try:
-                    async with self.chart_lock:
-                        photo = await self.run(
-                            make_chart,
-                            frame,
-                            pair,
-                        )
-
-                    await message.reply_photo(
-                        photo=io.BytesIO(photo),
-                        caption=(
-                            "📊 Completed 1H candles • "
-                            "timestamps in IST • PAPER only."
-                        ),
-                    )
-
-                except Exception as exc:
-                    LOG.warning(
-                        "Chart failed: %s",
-                        type(exc).__name__,
-                    )
-
-            await self.flush(context.bot)
-
-        elif command in ("stats", "weekly"):
-            await message.reply_text(
+        if cmd in ("stats", "weekly"):
+            await msg.reply_text(
                 await self.run(
                     self.store.summary,
-                    7 if command == "weekly" else None,
+                    7 if cmd == "weekly" else None,
                 )
             )
+            return
 
-        elif command == "export":
+        if cmd == "export":
             data = await self.run(self.store.export)
-
-            await message.reply_document(
+            await msg.reply_document(
                 document=io.BytesIO(data),
                 filename="jarvis_v12_paper.csv",
             )
+            return
 
-        elif command == "cleanup":
-            await message.reply_text(
+        if cmd == "cleanup":
+            await msg.reply_text(
                 await self.run(self.store.cleanup)
             )
+            return
 
-        else:
-            await message.reply_text(
-                "JARVIS V12 PAPER — one shared model account.\n"
-                "/start /stop\n"
+        if cmd not in ("signal", "status"):
+            await msg.reply_text(
+                "🤖 JARVIS V12 PAPER — one shared model account.\n"
+                "/start /stop /status\n"
                 "/signal btcusd|eurusd|gbpusd\n"
                 "/stats /weekly\n"
                 "Admin: /export /cleanup\n\n"
-                "Signals: first 10 minutes after 1H close.\n"
-                "Tracking: completed 5m candles.\n"
-                "Forex: London 08-12 OR "
-                "(London 13-17 AND NY 08-12), DST-aware.\n"
-                "BTC: 24/7.\n"
-                "SL=1.5 ATR. 50% at 1R, remaining at 2R; "
+                "🧠 Each check explains EMA20/50, RSI, ATR, "
+                "gap, candle age and session.\n"
+                "⏱ Signals: first 10 minutes after a "
+                "completed 1H close. BTC close "
+                ":00 UTC = :30 IST.\n"
+                "📊 Tracking: completed 5m candles, "
+                "strict stop-first.\n"
+                "🎯 50% at 1R, 50% at 2R; "
                 "original SL retained.\n"
-                "Strict stop-first if both touched.\n"
-                "Missing history => REVIEW.\n"
-                "🔔 Charts + explicit OPEN / TP1 / TP2 / SL updates.\n"
-                "BTC hourly close :00 UTC = :30 IST.\n"
-                "Paper estimates only; no broker orders "
-                "or guaranteed win rate."
+                "🔎 /status shows exact tracking blockers.\n"
+                "🥇 Gold requires a matching XAUUSD "
+                "spot-candle/MT5 bridge; disabled until configured.\n"
+                "PAPER only. No broker orders or guaranteed win rate."
             )
+            return
+
+        if self.pipeline.locked():
+            await msg.reply_text(
+                "⏳ A check is already running; retry shortly. "
+                "/stats is still available."
+            )
+            return
+
+        aliases = {
+            "btc-usd": "btcusd",
+            "eurusd=x": "eurusd",
+            "gbpusd=x": "gbpusd",
+            "gold": "xauusd",
+        }
+        argument = (
+            context.args[0].lower()
+            if context.args else "btcusd"
+        )
+        pair = aliases.get(argument, argument)
+
+        if cmd == "signal" and pair not in PAIRS:
+            await msg.reply_text(
+                "🥇 XAUUSD/GOLD is disabled: this deployment "
+                "has no matching spot-candle feed. An MT5 "
+                "data bridge is required; futures GC=F "
+                "will not be substituted."
+                if pair == "xauusd"
+                else (
+                    "Use /signal btcusd, /signal eurusd "
+                    "or /signal gbpusd."
+                )
+            )
+            return
+
+        async with self.pipeline:
+            healthy = await self.refresh()
+
+            issues = (
+                "\n".join(
+                    "• " + item
+                    for item in self.tracking_issues
+                )
+                or "No tracking blockers detected."
+            )
+
+            if cmd == "status":
+                await msg.reply_text(
+                    (
+                        "✅ Tracking healthy"
+                        if healthy
+                        else "⏸ New entries paused"
+                    )
+                    + "\n" + issues
+                    + "\nThis checks tracking only; "
+                    "strategy and risk gates still apply."
+                )
+                return
+
+            await msg.reply_text(
+                f"🔍 Checking {pair.upper()} — "
+                "strategy, data, timing and tracking..."
+            )
+
+            try:
+                if healthy:
+                    frame, reason = await self.check(
+                        pair, update.effective_chat.id
+                    )
+                else:
+                    frame, _, analysis = await self.run(
+                        explain_check, pair, int(time.time())
+                    )
+                    reason = (
+                        "⏸ NO NEW TRADE — tracking blocker:\n"
+                        + issues + "\n\n" + analysis
+                    )
+
+            except Exception as exc:
+                code = getattr(
+                    getattr(exc, "response", None),
+                    "status_code",
+                    None,
+                )
+                reason = (
+                    f"⚠️ {pair.upper()} analysis unavailable: "
+                    f"{type(exc).__name__}"
+                    + (f" HTTP {code}" if code else "")
+                )
+
+                if not healthy:
+                    reason += (
+                        "\nTracking blockers:\n" + issues
+                    )
+
+                await msg.reply_text(
+                    reason
+                    + "\nNo new trade was created. "
+                    "Existing trade history was not deleted."
+                )
+                return
+
+        pending = reason.startswith(
+            "🚨 NEW PAPER SIGNAL:"
+        )
+
+        await msg.reply_text(
+            "🔔 Paper signal queued with indicator reasons "
+            "and chart; following outcomes. "
+            "/stop unsubscribes."
+            if pending else reason
+        )
+
+        await self.flush(context.bot)
+
+        if not pending and not frame.empty:
+            try:
+                async with self.chart_lock:
+                    photo = await self.run(
+                        make_chart, frame, pair
+                    )
+
+                await msg.reply_photo(
+                    photo=io.BytesIO(photo),
+                    caption=(
+                        "📊 Completed 1H candles | "
+                        "explanation above | IST | PAPER only"
+                    ),
+                )
+
+            except Exception as exc:
+                LOG.warning(
+                    "Diagnostic chart failed: %s",
+                    type(exc).__name__,
+                )
 
     async def startup(self, app):
         await self.run(self.store.initialize)
@@ -2642,8 +2703,7 @@ class Engine:
 
         delay = float(
             os.getenv(
-                "POLLING_START_DELAY_SECONDS",
-                "0",
+                "POLLING_START_DELAY_SECONDS", "0"
             )
         )
 
@@ -2708,8 +2768,7 @@ def health_server(health):
                 "text/plain; charset=utf-8",
             )
             self.send_header(
-                "Content-Length",
-                str(len(body)),
+                "Content-Length", str(len(body))
             )
             self.end_headers()
             self.wfile.write(body)
@@ -2746,8 +2805,8 @@ async def error_handler(update, context):
             "Telegram 409 Conflict: another poller uses "
             "this token. Local /tmp locks do not coordinate "
             "separate Render containers. Stop duplicate "
-            "services/local bots; deployment overlap can "
-            "also cause this."
+            "services/local bots; deployment overlap "
+            "can also cause this."
         )
         return
 
@@ -2770,7 +2829,6 @@ async def error_handler(update, context):
                 LOG.warning(
                     "Timeout notification could not be delivered"
                 )
-
         return
 
     LOG.error(
@@ -2830,14 +2888,9 @@ def run_bot():
         )
 
     for command in (
-        "start",
-        "stop",
-        "help",
-        "signal",
-        "stats",
-        "weekly",
-        "export",
-        "cleanup",
+        "start", "stop", "help",
+        "signal", "status", "stats",
+        "weekly", "export", "cleanup",
     ):
         app.add_handler(
             CommandHandler(command, engine.command)
