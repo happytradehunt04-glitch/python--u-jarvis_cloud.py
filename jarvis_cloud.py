@@ -1,6 +1,8 @@
 """Jarvis V12: single-file PAPER bot with signal and tracking diagnostics."""
 
 import asyncio
+import hashlib
+import re
 import copy
 import csv
 import io
@@ -612,9 +614,84 @@ def indicator_report(frame, pair, now):
     )
 
 
+def alert_identity(text):
+    mode = "paused" if text.startswith("⏸ Automatic signals paused:") else "healthy"
+    normalized = re.sub(r", age \d+ min", "", text)
+    return mode, hashlib.sha256(normalized.encode()).hexdigest()
+
+
 def queue_tracking_alert(store, text, now):
+    """Persist deduplication in existing meta table; preserve financial records."""
+    mode, fingerprint = alert_identity(text)
+    key = "tracking_notice_v2"
     with store.db() as db:
-        store.notify(db, text, now)
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(f"SELECT value FROM {M} WHERE key=?", (key,)).fetchone()
+        state = json.loads(row[0]) if row else None
+        if state is None:
+            previous = db.execute(
+                f"SELECT text,created FROM {O} WHERE text LIKE ? OR text LIKE ? ORDER BY id DESC LIMIT 1",
+                ("⏸ Automatic signals paused:%", "✅ Tracking recovered.%"),
+            ).fetchone()
+            if previous:
+                old_mode, old_fp = alert_identity(previous[0])
+                state = dict(mode=old_mode, fingerprint=old_fp, sent_at=previous[1])
+            else:
+                state = dict(mode="healthy", fingerprint="", sent_at=0)
+        changed = state["mode"] != mode or (mode == "paused" and state["fingerprint"] != fingerprint)
+        remind = mode == "paused" and now-state["sent_at"] >= 86400
+        if changed or remind:
+            # Supersede queued diagnostic alerts only, never trade updates/events.
+            db.execute(f"DELETE FROM {O} WHERE delivered IS NULL AND (text LIKE ? OR text LIKE ?)",
+                       ("⏸ Automatic signals paused:%", "✅ Tracking recovered.%"))
+            store.notify(db, text, now)
+            state = dict(mode=mode, fingerprint=fingerprint, sent_at=now)
+        else:
+            # Coalesce a pre-upgrade backlog to its newest diagnostic per chat.
+            db.execute(f"""DELETE FROM {O} WHERE delivered IS NULL AND
+                (text LIKE ? OR text LIKE ?) AND id NOT IN (
+                  SELECT MAX(id) FROM {O} WHERE delivered IS NULL AND
+                  (text LIKE ? OR text LIKE ?) GROUP BY chat_id)""",
+                ("⏸ Automatic signals paused:%", "✅ Tracking recovered.%",
+                 "⏸ Automatic signals paused:%", "✅ Tracking recovered.%"))
+        db.execute(f"INSERT OR REPLACE INTO {M}(key,value) VALUES (?,?)", (key,json.dumps(state)))
+
+
+def fetch_recovery(store, pair, frame, now, since):
+    """Bounded backfill from the SAME Yahoo source; no fabricated candles."""
+    if pair == "btcusd" or frame.empty:
+        return frame
+    first = int(frame.index[0])
+    missing = next((ts for ts in range(since, first, 300) if market_open(pair,ts)), None)
+    if missing is None:
+        return frame
+    attempt = store.claim_recovery(pair,since,missing,now)
+    if attempt is None:
+        return frame
+    end = min(first,missing+21600,now)
+    details = f"Missing expected 5m opens {local_time(missing)} to {local_time(end)} (end exclusive)"
+    try:
+        query = urlencode(dict(period1=missing,period2=end,interval="5m"))
+        raw = json_get("https://query1.finance.yahoo.com/v8/finance/chart/"+quote(PAIRS[pair],safe="")+"?"+query)
+        chart = raw["chart"]
+        if chart.get("error") or not chart.get("result"):
+            raise ValueError("Yahoo recovery API error")
+        item = chart["result"][0]
+        recovered = pd.DataFrame(item["indicators"]["quote"][0],index=item["timestamp"]).rename(columns=str.title)
+        recovered = recovered.loc[~recovered[["Open","High","Low","Close"]].isna().all(axis=1)]
+        recovered = normalize(recovered,300,now)
+        recovered = recovered.loc[(recovered.index>=missing)&(recovered.index<end)]
+        store.record_recovery(pair,details+f"; attempt {attempt}/6 returned {len(recovered)} closed bars.")
+        if recovered.empty:
+            return frame
+        merged = pd.concat([frame,recovered]).sort_index()
+        return merged.loc[~merged.index.duplicated(keep="last")]
+    except Exception as exc:
+        code = getattr(getattr(exc,"response",None),"status_code",None)
+        store.record_recovery(pair,details+f"; attempt {attempt}/6: {type(exc).__name__}"+(f" HTTP {code}" if code else ""))
+        LOG.warning("Backfill failed for %s: %s HTTP=%s",pair,type(exc).__name__,code)
+        return frame
+
 
 
 @dataclass(frozen=True)
@@ -1227,6 +1304,40 @@ class Store:
 
         return ledger
 
+    def claim_recovery(self, pair, cursor, missing, now):
+        key = "recovery_v2:"+pair
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(f"SELECT value FROM {M} WHERE key=?",(key,)).fetchone()
+            state = json.loads(row[0]) if row else {}
+            if state.get("cursor") != cursor:
+                state = dict(cursor=cursor,attempts=0,next_try=0,first_missing=missing,note="")
+            n = state["attempts"]
+            if n>=6 or now<state["next_try"]:
+                return None
+            delays = (60,300,900,3600,21600,86400)
+            state.update(attempts=n+1,next_try=now+delays[n])
+            db.execute(f"INSERT OR REPLACE INTO {M}(key,value) VALUES (?,?)",(key,json.dumps(state)))
+            return n+1
+
+
+    def record_recovery(self, pair, note):
+        key = "recovery_v2:"+pair
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(f"SELECT value FROM {M} WHERE key=?",(key,)).fetchone()
+            if row:
+                state = json.loads(row[0])
+                state["note"] = note
+                db.execute(f"UPDATE {M} SET value=? WHERE key=?",(json.dumps(state),key))
+
+
+    def recovery_notes(self):
+        with self.db() as db:
+            rows = db.execute(f"SELECT value FROM {M} WHERE key LIKE 'recovery_v2:%'").fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+
     def notify(
         self, db, text, now, extra=None, chart=None
     ):
@@ -1643,114 +1754,71 @@ class Store:
     def summary(self, days=None):
         now = int(time.time())
         cutoff = now - days * 86400 if days else 0
-
+        def finite(value):
+            return isinstance(value, (int, float)) and math.isfinite(value)
         with self.db() as db:
-            rows = [
-                dict(row)
-                for row in db.execute(
-                    f"SELECT * FROM {T}"
-                )
-            ]
-            meta = dict(
-                db.execute(
-                    f"SELECT key,value FROM {M}"
-                )
-            )
-
-            base = float(meta["initial_balance"])
-            cash = base + db.execute(
-                f"SELECT COALESCE(SUM(pnl),0) FROM {E}"
-            ).fetchone()[0]
-            booked = db.execute(
-                f"SELECT COALESCE(SUM(pnl),0) FROM {E} "
-                "WHERE ts>=?",
-                (cutoff,),
-            ).fetchone()[0]
-
-        floating = sum(
-            trade["remaining"]
-            * trade["side"]
-            * (trade["mark"] - trade["entry"])
-            / trade["distance"]
-            * trade["risk"]
-            for trade in rows
-            if trade["status"] in ACTIVE
-            and trade["entry"] is not None
-            and trade["mark"] is not None
-        )
-
-        lines = [
-            "📊 PAPER STATS — "
-            + ("last 7 days" if days else "all time"),
-            f"Ledger {meta['ledger_id']}",
-            f"💵 Cash ${cash:.2f} | "
-            f"last-mark equity ~${cash + floating:.2f}",
-            f"📈 Booked PnL in window ${booked:+.2f} "
-            "(fees/partials included)",
-        ]
-
+            db.execute("BEGIN")
+            rows = [dict(row) for row in db.execute(f"SELECT * FROM {T}")]
+            meta = dict(db.execute(f"SELECT key,value FROM {M}"))
+            booked = db.execute(f"SELECT COALESCE(SUM(pnl),0) FROM {E} WHERE ts>=? AND ts<=?", (cutoff, now)).fetchone()[0]
+            lifetime = db.execute(f"SELECT COALESCE(SUM(pnl),0) FROM {E} WHERE ts<=?", (now,)).fetchone()[0]
+            by_trade = dict(db.execute(f"SELECT trade_id,SUM(pnl) FROM {E} WHERE ts<=? GROUP BY trade_id", (now,)))
+        base = float(meta["initial_balance"])
+        cash = base + lifetime
+        valid_closed = [t for t in rows if t["status"] == "CLOSED" and finite(t["net_r"]) and finite(t["risk"]) and t["closed"] is not None and t["closed"] <= now]
+        closed = [t for t in valid_closed if t["closed"] >= cutoff]
+        wins = sum(t["net_r"] > 1e-9 for t in closed)
+        losses = sum(t["net_r"] < -1e-9 for t in closed)
+        flat = len(closed) - wins - losses
+        rate = f"{100*wins/len(closed):.1f}%" if closed else "N/A"
+        closed_net = sum(t["risk"]*t["net_r"] for t in closed)
+        active = [t for t in rows if t["status"] in ACTIVE]
+        unknown = []
+        floating = 0.0
+        marks = []
+        for t in active:
+            if t["status"] == "REVIEW":
+                unknown.append(t)
+                continue
+            if t["status"] == "PENDING":
+                continue
+            if not (finite(t["mark"]) and finite(t["entry"]) and finite(t["distance"]) and t["distance"] > 0 and t["mark_ts"] is not None and 0 <= now-t["mark_ts"] <= 900):
+                unknown.append(t)
+                continue
+            floating += t["remaining"]*t["side"]*(t["mark"]-t["entry"])/t["distance"]*t["risk"]
+            marks.append(t["mark_ts"])
+        lines = ["📊 PAPER RESULTS — " + (f"last {days} days" if days else "all time"),
+                 f"Ledger {meta['ledger_id']}", f"💵 Booked cash: ${cash:.2f}",
+                 f"📒 Booked PnL in window: ${booked:+.2f} (fees/partial exits included)",
+                 f"🏁 Trades closed in window: net ${closed_net:+.2f}",
+                 f"✅ Profitable {wins} | ❌ Losing {losses} | ➖ Flat {flat}",
+                 f"📊 Known closed-trade win rate: {rate} | sample {len(closed)}"]
+        if unknown:
+            lines.append(f"⚠️ CURRENT EQUITY: UNVERIFIED — {len(unknown)} unresolved/stale position(s). No old mark is counted as current profit.")
+        elif marks:
+            lines.append(f"📍 Stored-mark equity estimate: ~${cash+floating:.2f}; oldest mark {local_time(min(marks))}")
+        else:
+            lines.append(f"📍 No filled active positions; booked equity ${cash:.2f}")
         for pair in PAIRS:
-            group = [
-                trade for trade in rows
-                if trade["pair"] == pair
-            ]
-            closed = [
-                trade for trade in group
-                if trade["status"] == "CLOSED"
-                and trade["closed"] >= cutoff
-            ]
-
-            tp2 = sum(
-                trade["reason"] == "TP2"
-                for trade in closed
-            )
-            sl = sum(
-                trade["reason"] == "SL"
-                for trade in closed
-            )
-            wins = sum(
-                trade["net_r"] > 0
-                for trade in closed
-            )
-            winrate = (
-                f"{100 * wins / len(closed):.1f}%"
-                if closed else "N/A"
-            )
-
-            def count(status):
-                return sum(
-                    trade["status"] == status
-                    for trade in group
-                )
-
-            lines.extend([
-                "",
-                f"💱 {pair.upper()}",
-                f"🏆 TP2 {tp2} | ❌ SL {sl} | "
-                f"closed {len(closed)}",
-                f"⏳ Pending {count('PENDING')} | "
-                f"🟡 Open {count('OPEN')} | "
-                f"🎯 Partial {count('PARTIAL')} | "
-                f"🔎 Review {count('REVIEW')}",
-                f"📊 Profitable closed trades: "
-                f"{winrate} (after costs)",
-            ])
-
-        lines.extend([
-            "",
-            "🥇 GOLD: disabled until an XAUUSD "
-            "spot-candle bridge is connected.",
-            "Active counts are current; outcome counts "
-            "use the selected window. TP1 is not counted "
-            "as a completed win.",
-        ])
-
-        if meta.get("legacy_preserved") == "1":
-            lines.append(
-                "Legacy tables preserved separately; "
-                "these numbers are this ledger only."
-            )
-
+            group = [t for t in rows if t["pair"] == pair]
+            settled = [t for t in closed if t["pair"] == pair]
+            win = sum(t["net_r"] > 1e-9 for t in settled)
+            count = lambda state: sum(t["status"] == state for t in group)
+            pct = f"{100*win/len(settled):.1f}%" if settled else "N/A (no settled outcome)"
+            lines.extend(["", f"💱 {pair.upper()}",
+                f"🏆 TP2 {sum(t['reason']=='TP2' for t in settled)} | 🛑 SL exits {sum(t['reason']=='SL' for t in settled)} | closed {len(settled)}",
+                f"Net closed PnL ${sum(t['risk']*t['net_r'] for t in settled):+.2f} | profitable {pct}",
+                f"Pending {count('PENDING')} | Open {count('OPEN')} | Partial {count('PARTIAL')} | REVIEW {count('REVIEW')}"])
+        for t in unknown:
+            last = local_time(t["checked"]+300)
+            lines.append(f"🔎 #{t['id']} {t['pair'].upper()}: {t['status']}; last processed close {last}; final PnL UNKNOWN.")
+        mismatch = [t for t in valid_closed if abs(by_trade.get(t["id"],0)-t["risk"]*t["net_r"]) > .02]
+        invalid = [t for t in rows if t["status"] == "CLOSED" and t not in valid_closed]
+        if mismatch or invalid:
+            lines.append(f"⚠️ LEDGER AUDIT REQUIRED: {len(mismatch)} event/outcome mismatch(es), {len(invalid)} incomplete closed record(s).")
+        lines.extend(["", "Open/REVIEW outcomes are excluded from closed win rate; completed results are incomplete until REVIEW is resolved.",
+                      "TP1 is a partial exit, not a completed win. Cash and closed-trade PnL can differ because fees/partials book before closure.",
+                      "🥇 Gold remains disabled until its spot-candle bridge is connected."])
         return "\n".join(lines)
 
     def export(self):
@@ -2141,7 +2209,7 @@ class Engine:
 
     async def run(self, function, *args):
         if function in (
-            fetch, signal_check, explain_check
+            fetch, signal_check, explain_check, fetch_recovery
         ):
             async with self.workers:
                 return await asyncio.to_thread(
@@ -2153,111 +2221,91 @@ class Engine:
         )
 
     async def refresh(self):
-        self.tracking_issues = []
+            self.tracking_issues = []
 
-        trades = await self.run(self.store.active)
-        cursors = {}
+            trades = await self.run(self.store.active)
+            cursors = {}
 
-        for trade in trades:
-            pair = trade["pair"]
-            start = trade["checked"] + 300
-            cursors[pair] = min(
-                cursors.get(pair, start),
-                start,
-            )
-
-        now = int(time.time())
-
-        results = await asyncio.gather(
-            *(
-                self.run(fetch, pair, 5, now, start)
-                for pair, start in cursors.items()
-            ),
-            return_exceptions=True,
-        )
-
-        healthy = True
-
-        for pair, result in zip(cursors, results):
-            if isinstance(result, BaseException):
-                code = getattr(
-                    getattr(result, "response", None),
-                    "status_code",
-                    None,
-                )
-                detail = (
-                    f"{pair.upper()}: data fetch "
-                    f"{type(result).__name__}"
-                    + (f" HTTP {code}" if code else "")
-                )
-                self.tracking_issues.append(detail)
-                LOG.warning("%s", detail)
-                healthy = False
-                continue
-
-            await self.run(
-                self.store.track, pair, result, now
-            )
-
-        for trade in await self.run(self.store.active):
-            age = now - trade["checked"] - 300
-
-            if trade["status"] == "REVIEW":
-                healthy = False
-                self.tracking_issues.append(
-                    f"#{trade['id']} {trade['pair'].upper()}: "
-                    f"REVIEW; {trade.get('reason') or 'history gap'}; "
-                    "last processed close "
-                    f"{local_time(trade['checked'] + 300)}"
+            for trade in trades:
+                pair = trade["pair"]
+                start = trade["checked"] + 300
+                cursors[pair] = min(
+                    cursors.get(pair, start),
+                    start,
                 )
 
-            elif (
-                trade["status"] != "PENDING"
-                and market_open(trade["pair"], now)
-                and age > 900
-            ):
-                healthy = False
-                self.tracking_issues.append(
-                    f"#{trade['id']} {trade['pair'].upper()}: "
-                    "catching up/stale, last processed close "
-                    f"{local_time(trade['checked'] + 300)}, "
-                    f"age {int(age // 60)} min"
+            review_pairs = {t["pair"] for t in trades if t["status"] == "REVIEW"}
+            now = int(time.time())
+
+            results = await asyncio.gather(
+                *(
+                    self.run(fetch, pair, 5, now, start)
+                    for pair, start in cursors.items()
+                ),
+                return_exceptions=True,
+            )
+
+            healthy = True
+
+            for pair, result in zip(cursors, results):
+                if isinstance(result, BaseException):
+                    code = getattr(
+                        getattr(result, "response", None),
+                        "status_code",
+                        None,
+                    )
+                    detail = (
+                        f"{pair.upper()}: data fetch "
+                        f"{type(result).__name__}"
+                        + (f" HTTP {code}" if code else "")
+                    )
+                    self.tracking_issues.append(detail)
+                    LOG.warning("%s", detail)
+                    healthy = False
+                    continue
+
+                if pair in review_pairs:
+                    result = await self.run(fetch_recovery,self.store,pair,result,now,cursors[pair])
+                await self.run(
+                    self.store.track, pair, result, now
                 )
 
-        was_healthy = getattr(
-            self, "_diag_healthy", True
-        )
-        self._diag_healthy = healthy
+            for trade in await self.run(self.store.active):
+                age = now - trade["checked"] - 300
 
-        if (
-            not healthy
-            and now - getattr(self, "_diag_notice_at", 0)
-            >= 1800
-        ):
-            self._diag_notice_at = now
+                if trade["status"] == "REVIEW":
+                    healthy = False
+                    self.tracking_issues.append(
+                        f"#{trade['id']} {trade['pair'].upper()}: "
+                        f"REVIEW; {trade.get('reason') or 'history gap'}; "
+                        "last processed close "
+                        f"{local_time(trade['checked'] + 300)}"
+                    )
 
-            await self.run(
-                queue_tracking_alert,
-                self.store,
-                "⏸ Automatic signals paused:\n"
-                + "\n".join(self.tracking_issues),
-                now,
-            )
+                elif (
+                    trade["status"] != "PENDING"
+                    and market_open(trade["pair"], now)
+                    and age > 900
+                ):
+                    healthy = False
+                    self.tracking_issues.append(
+                        f"#{trade['id']} {trade['pair'].upper()}: "
+                        "catching up/stale, last processed close "
+                        f"{local_time(trade['checked'] + 300)}, "
+                        f"age {int(age // 60)} min"
+                    )
 
-        elif healthy and not was_healthy:
-            await self.run(
-                queue_tracking_alert,
-                self.store,
-                "✅ Tracking recovered. Fresh setups must "
-                "still pass timing, strategy and risk checks.",
-                now,
-            )
-
-        return healthy
+            if not healthy:
+                await self.run(queue_tracking_alert,self.store,
+                    "⏸ Automatic signals paused:\n"+"\n".join(self.tracking_issues),now)
+            else:
+                await self.run(queue_tracking_alert,self.store,
+                    "✅ Tracking recovered. Fresh setups must still pass timing, strategy and risk checks.",now)
+            return healthy
 
     async def check(self, pair, requester=None):
         frame, setup, reason = await self.run(
-            explain_check,
+            explain_check, fetch_recovery,
             pair,
             int(time.time()),
         )
@@ -2506,7 +2554,7 @@ class Engine:
                 cmd == "start",
             )
             await msg.reply_text(
-                "✅ Subscribed to PAPER signals. /help /status"
+                "✅ Subscribed to PAPER signals. /status shows existing blockers. /start does not reset or repair REVIEW trades."
                 if cmd == "start"
                 else (
                     "Unsubscribed; existing model trades "
@@ -2606,6 +2654,9 @@ class Engine:
             )
 
             if cmd == "status":
+                notes = await self.run(self.store.recovery_notes)
+                if notes:
+                    issues += "\nBackfill attempts:\n"+"\n".join(x.get("note", "")+(" No more targeted retries for this cursor." if x["attempts"]>=6 else "") for x in notes)
                 await msg.reply_text(
                     (
                         "✅ Tracking healthy"
@@ -2919,3 +2970,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
