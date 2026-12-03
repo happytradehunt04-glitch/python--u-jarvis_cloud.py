@@ -2305,7 +2305,7 @@ class Engine:
 
     async def check(self, pair, requester=None):
         frame, setup, reason = await self.run(
-            explain_check, fetch_recovery,
+            explain_check,
             pair,
             int(time.time()),
         )
